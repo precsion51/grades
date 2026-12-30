@@ -1,0 +1,1912 @@
+namespace grades
+
+// ---------- data ----------
+
+struct Term {
+    name: str
+    hidden: bool
+}
+
+struct Group {
+    name: str
+}
+
+struct Item {
+    name: str
+    weight: str
+    mark: str
+    group: u64
+}
+
+struct Course {
+    name: str
+    credits: str
+    term: u64
+    hidden: bool
+    overall: str
+    groups: Vec<Group>
+    items: Vec<Item>
+}
+
+@derive(Copy, Eq)
+enum View {
+    Home
+    Course
+    Cumulative
+}
+
+@derive(Copy, Eq)
+enum Dialog {
+    None
+    NewCourse
+    NewTerm
+    EditTerm
+    Targets
+    TermMenu
+    ConfirmCourse(u64)
+    ConfirmTerm(u64)
+}
+
+struct State {
+    terms: Vec<Term>
+    courses: Vec<Course>
+    target: str
+    view: View
+    sel: u64
+    sel_term: u64
+    open_group: Option<u64>
+    dialog: Dialog
+    draft_name: str
+    draft_credits: str
+    side_open: bool
+    whatif: str
+    can_undo: bool
+    undo_terms: Vec<Term>
+    undo_courses: Vec<Course>
+}
+
+enum Msg {
+    SelectTerm(u64)
+    OpenCourse(u64)
+    ShowHome
+    ShowCumulative
+    OpenDialog(Dialog)
+    CloseDialog
+    SetDraftName(str)
+    SetDraftCredits(str)
+    SaveNewCourse
+    SaveNewTerm
+    SaveTermName
+    ConfirmDelete
+    Undo
+    MoveTermUp(u64)
+    MoveTermDown(u64)
+    MoveCourseUp(u64)
+    MoveCourseDown(u64)
+    SetWhatif(str)
+    ToggleTerm(u64)
+    ToggleCourse(u64)
+    SetCourseName(u64, str)
+    SetCredits(u64, str)
+    SetOverall(u64, str)
+    SetTarget(str)
+    ToggleGroup(u64)
+    AddGroup
+    DeleteGroup(u64)
+    SetGroupName(u64, str)
+    AddItem(u64)
+    SetItemName(u64, str)
+    SetItemWeight(u64, str)
+    SetItemMark(u64, str)
+    DeleteItem(u64)
+    ToggleSide
+    Quit
+}
+
+// ---------- numbers ----------
+
+fn parse_num(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let v = std.num.parse_f64(t) ?? -1.0
+    if v < 0.0 { return .None }
+    .Some(v)
+}
+
+fn fmt1(x: f64) -> str {
+    let n = (x * 10.0).round().to_i64()
+    "${n / 10}.${(n % 10).abs()}"
+}
+
+fn pad2(v: i64) -> str {
+    if v < 10 { "0${v}" } else { "${v}" }
+}
+
+fn fmt2(x: f64) -> str {
+    let n = (x * 100.0).round().to_i64()
+    "${n / 100}.${pad2((n % 100).abs())}"
+}
+
+fn opt_pct(o: Option<f64>) -> str {
+    match o {
+        .Some(x) => "${fmt1(x)}%",
+        .None => "—",
+    }
+}
+
+// ---------- one course ----------
+
+@derive(Copy)
+struct Stats {
+    graded_w: f64
+    points: f64
+    total_w: f64
+    graded_n: u64
+    total_n: u64
+}
+
+fn stats(c: Course) -> Stats {
+    let st = Stats { graded_w: 0.0, points: 0.0, total_w: 0.0, graded_n: 0, total_n: 0 }
+    for it in c.items {
+        let w = parse_num(it.weight) ?? 0.0
+        st.total_w += w
+        st.total_n += 1
+        match parse_num(it.mark) {
+            .Some(m) => {
+                st.graded_w += w
+                st.points += w * m / 100.0
+                st.graded_n += 1
+            }
+            .None => (),
+        }
+    }
+    st
+}
+
+/// The course grade: from the graded assessments, else the overall field.
+fn course_value(c: Course) -> Option<f64> {
+    let st = stats(c)
+    if st.graded_w > 0.0 { return .Some(st.points / st.graded_w * 100.0) }
+    parse_num(c.overall)
+}
+
+/// The mark needed on the assessments still to come to reach `target`.
+fn course_need(c: Course, target: f64) -> Option<f64> {
+    let st = stats(c)
+    let remaining = st.total_w - st.graded_w
+    if st.graded_w <= 0.0 || remaining <= 0.0 { return .None }
+    .Some((target - st.points) / remaining * 100.0)
+}
+
+fn course_need_line(n: Option<f64>, st: Stats, target: f64) -> str {
+    match n {
+        .Some(x) => {
+            if x <= 0.0 {
+                "Already above ${fmt1(target)}."
+            } else if x > 100.0 {
+                "Out of reach: ${fmt1(target)} needs ${fmt1(x)}% on the ${fmt1(st.total_w - st.graded_w)}% left."
+            } else {
+                "Need ${fmt1(x)}% on the ${fmt1(st.total_w - st.graded_w)}% left to reach ${fmt1(target)}."
+            }
+        }
+        .None => if st.total_w <= 0.0 { "Add categories and assessments to see what you need." } else { "Everything is graded." },
+    }
+}
+
+/// Course grade if the next assessment (weight w) is marked m.
+fn whatif(st: Stats, w: f64, m: f64) -> f64 {
+    (st.points + w * m / 100.0) / (st.graded_w + w) * 100.0
+}
+
+@derive(Copy)
+struct GStats {
+    total_w: f64
+    graded_w: f64
+    points: f64
+    total_n: u64
+    graded_n: u64
+}
+
+fn group_stats(c: Course, gi: u64) -> GStats {
+    let g = GStats { total_w: 0.0, graded_w: 0.0, points: 0.0, total_n: 0, graded_n: 0 }
+    for it in c.items {
+        if it.group == gi {
+            let w = parse_num(it.weight) ?? 0.0
+            g.total_w += w
+            g.total_n += 1
+            match parse_num(it.mark) {
+                .Some(m) => {
+                    g.graded_w += w
+                    g.points += w * m / 100.0
+                    g.graded_n += 1
+                }
+                .None => (),
+            }
+        }
+    }
+    g
+}
+
+fn group_avg(g: GStats) -> Option<f64> {
+    if g.graded_w <= 0.0 { return .None }
+    .Some(g.points / g.graded_w * 100.0)
+}
+
+fn next_item(c: Course, gi: u64) -> Option<u64> {
+    for i in 0..c.items.len() {
+        let it = c.items[i]
+        if it.group == gi && parse_num(it.mark) is .None { return .Some(i) }
+    }
+    .None
+}
+
+// ---------- the whole plan ----------
+
+@derive(Copy)
+struct Totals {
+    graded_credits: f64
+    points: f64
+    left_credits: f64
+    graded_count: u64
+    left_count: u64
+}
+
+fn term_hidden(terms: Vec<Term>, c: Course) -> bool {
+    if c.term < terms.len() { terms[c.term].hidden } else { false }
+}
+
+/// A course whose name still has a blank attempt is being retaken: the graded attempts for
+/// that name drop out of the projection and the blank attempt counts as credits left.
+fn open_name(courses: Vec<Course>, terms: Vec<Term>, name: str) -> bool {
+    for c in courses {
+        if c.name == name && !c.hidden && !term_hidden(terms, c) && course_value(c) is .None {
+            return true
+        }
+    }
+    false
+}
+
+/// True when this graded course is the one that counts for its name: the highest grade,
+/// earliest row on a tie.
+fn is_best(courses: Vec<Course>, terms: Vec<Term>, i: u64) -> bool {
+    let c = courses[i]
+    if c.hidden || term_hidden(terms, c) { return false }
+    let g = course_value(c) ?? -1.0
+    for j in 0..courses.len() {
+        let o = courses[j]
+        if j == i || o.name != c.name || o.hidden || term_hidden(terms, o) { continue }
+        match course_value(o) {
+            .Some(og) => {
+                if og > g { return false }
+                if og == g && j < i { return false }
+            }
+            .None => (),
+        }
+    }
+    true
+}
+
+/// Sum the graded points (one counting attempt per name) and the credits still left.
+/// `prefix` limits it to names starting with it; `only_term` to one term.
+/// With `project`, a blank retake replaces the graded attempt of that name (the future record);
+/// without it, only grades that are out count (the record so far).
+fn totals(courses: Vec<Course>, terms: Vec<Term>, prefix: str, only_term: Option<u64>, project: bool) -> Totals {
+    let t = Totals {
+        graded_credits: 0.0,
+        points: 0.0,
+        left_credits: 0.0,
+        graded_count: 0,
+        left_count: 0,
+    }
+    for i in 0..courses.len() {
+        let c = courses[i]
+        if c.hidden || term_hidden(terms, c) { continue }
+        if !prefix.is_empty() && !c.name.starts_with(prefix) { continue }
+        if only_term is .Some(ti) && c.term != ti { continue }
+        let cr = parse_num(c.credits) ?? 0.0
+        match course_value(c) {
+            .Some(g) => {
+                if project && open_name(courses, terms, c.name) { continue }
+                if is_best(courses, terms, i) {
+                    t.graded_credits += cr
+                    t.points += cr * g
+                    t.graded_count += 1
+                }
+            }
+            .None => {
+                t.left_credits += cr
+                t.left_count += 1
+            }
+        }
+    }
+    t
+}
+
+fn whatif_final(t: Totals, g: f64) -> Option<f64> {
+    let total = t.graded_credits + t.left_credits
+    if total <= 0.0 { return .None }
+    .Some((t.points + t.left_credits * g) / total)
+}
+
+fn average(t: Totals) -> Option<f64> {
+    if t.graded_credits <= 0.0 { return .None }
+    .Some(t.points / t.graded_credits)
+}
+
+fn needed(t: Totals, target: f64) -> Option<f64> {
+    if t.left_credits <= 0.0 { return .None }
+    .Some((target * (t.graded_credits + t.left_credits) - t.points) / t.left_credits)
+}
+
+fn need_line(n: Option<f64>, t: Totals) -> str {
+    match n {
+        .Some(x) => {
+            if x <= 0.0 {
+                "Already above the target."
+            } else if x > 100.0 {
+                "Out of reach (needs ${fmt1(x)}%)."
+            } else {
+                "Need ${fmt1(x)}% average on the ${fmt2(t.left_credits)} credits left (${t.left_count} courses)."
+            }
+        }
+        .None => if t.left_credits <= 0.0 { "Everything is graded." } else { "No graded courses yet." },
+    }
+}
+
+fn term_count(courses: Vec<Course>, ti: u64) -> u64 {
+    let n: u64 = 0
+    for c in courses {
+        if c.term == ti { n += 1 }
+    }
+    n
+}
+
+// ---------- saving ----------
+
+fn data_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    std.path.join(home, ".local/share/grades/grades.txt")
+}
+
+fn encode(s: State) -> str {
+    let text = ""
+    for i in 0..s.terms.len() {
+        let tm = s.terms[i]
+        let th = if tm.hidden { "1" } else { "0" }
+        text.push("term ${tm.name}|${th}\n")
+        for c in s.courses {
+            if c.term == i {
+                let ch = if c.hidden { "1" } else { "0" }
+                text.push("course ${c.name}|${c.credits}|${c.overall}|${ch}\n")
+                for g in c.groups {
+                    text.push("group ${g.name}\n")
+                }
+                for it in c.items {
+                    text.push("item ${it.group}|${it.name}|${it.weight}|${it.mark}\n")
+                }
+            }
+        }
+    }
+    text.push("target ${s.target}\n")
+    text
+}
+
+fn decode(text: str) -> State {
+    let s = State {
+        terms: [],
+        courses: [],
+        target: "70.0",
+        view: View.Home,
+        sel: 0,
+        sel_term: 0,
+        open_group: .None,
+        dialog: Dialog.None,
+        draft_name: "",
+        draft_credits: "0.50",
+        side_open: false,
+        whatif: "",
+        can_undo: false,
+        undo_terms: [],
+        undo_courses: [],
+    }
+    for line in text.lines() {
+        if line.starts_with("term ") {
+            let body = line[5..].clone()
+            let parts = std.text.split(body, "|")
+            let hidden = parts.len() > 1 && parts[1] == "1"
+            s.terms.push(Term { name: parts[0].clone(), hidden: hidden })
+        } else if line.starts_with("course ") {
+            let body = line[7..].clone()
+            let parts = std.text.split(body, "|")
+            if parts.len() >= 3 {
+                let ti = if s.terms.len() > 0 { s.terms.len() - 1 } else { 0 }
+                let hidden = parts.len() > 3 && parts[3] == "1"
+                s.courses.push(Course {
+                    name: parts[0].clone(),
+                    credits: parts[1].clone(),
+                    term: ti,
+                    hidden: hidden,
+                    overall: parts[2].clone(),
+                    groups: [],
+                    items: [],
+                })
+            }
+        } else if line.starts_with("group ") {
+            if s.courses.len() > 0 {
+                let body = line[6..].clone()
+                let parts = std.text.split(body, "|")
+                s.courses[s.courses.len() - 1].groups.push(Group { name: parts[0].clone() })
+            }
+        } else if line.starts_with("item ") {
+            if s.courses.len() > 0 {
+                let body = line[5..].clone()
+                let parts = std.text.split(body, "|")
+                if parts.len() >= 4 {
+                    let gi = std.num.parse_u64(parts[0]) ?? 0
+                    s.courses[s.courses.len() - 1].items.push(Item {
+                        name: parts[1].clone(),
+                        weight: parts[2].clone(),
+                        mark: parts[3].clone(),
+                        group: gi,
+                    })
+                }
+            }
+        } else if line.starts_with("target ") {
+            s.target = line[7..].clone()
+        }
+    }
+    if s.terms.len() > 0 { s.sel_term = s.terms.len() - 1 }
+    s
+}
+
+fn save(s: State) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let p = data_path()
+    let dir = std.path.parent(p) ?? "."
+    let d = try std.sys.Fs.make_dir_all(dir)
+    if d is .Err(_) { return false }
+    let w = try std.sys.write_text(p, encode(s))
+    w.is_ok()
+}
+
+fn load() -> State needs { std.sys.Fs, std.sys.Env } {
+    decode(std.sys.Fs.read_text(data_path()) ?? "")
+}
+
+// ---------- updates ----------
+
+fn drop_course(mut s: State, i: u64) -> bool {
+    if i < s.courses.len() {
+        let r = try s.courses.remove(i)
+        if r is .Err(_) { return false }
+        if s.sel >= s.courses.len() && s.sel > 0 { s.sel -= 1 }
+        return true
+    }
+    false
+}
+
+fn drop_term(mut s: State, ti: u64) -> bool {
+    if ti >= s.terms.len() { return false }
+    let r = try s.terms.remove(ti)
+    if r is .Err(_) { return false }
+    let keep: Vec<Course> = []
+    for c in s.courses {
+        if c.term != ti {
+            let t = if c.term > ti { c.term - 1 } else { c.term }
+            keep.push(Course {
+                name: c.name.clone(),
+                credits: c.credits.clone(),
+                term: t,
+                hidden: c.hidden,
+                overall: c.overall.clone(),
+                groups: c.groups.clone(),
+                items: c.items.clone(),
+            })
+        }
+    }
+    s.courses = keep
+    if s.sel_term >= s.terms.len() && s.sel_term > 0 { s.sel_term -= 1 }
+    true
+}
+
+fn course_copy(c: Course) -> Course {
+    Course {
+        name: c.name.clone(),
+        credits: c.credits.clone(),
+        term: c.term,
+        hidden: c.hidden,
+        overall: c.overall.clone(),
+        groups: c.groups.clone(),
+        items: c.items.clone(),
+    }
+}
+
+fn swap_terms(mut s: State, a: u64, b: u64) {
+    let out: Vec<Term> = []
+    for k in 0..s.terms.len() {
+        if k == a {
+            out.push(Term { name: s.terms[b].name.clone(), hidden: s.terms[b].hidden })
+        } else if k == b {
+            out.push(Term { name: s.terms[a].name.clone(), hidden: s.terms[a].hidden })
+        } else {
+            out.push(Term { name: s.terms[k].name.clone(), hidden: s.terms[k].hidden })
+        }
+    }
+    s.terms = out
+    for c in mut s.courses {
+        if c.term == a {
+            c.term = b
+        } else if c.term == b {
+            c.term = a
+        }
+    }
+    if s.sel_term == a {
+        s.sel_term = b
+    } else if s.sel_term == b {
+        s.sel_term = a
+    }
+}
+
+fn swap_courses(mut s: State, a: u64, b: u64) {
+    let out: Vec<Course> = []
+    for k in 0..s.courses.len() {
+        if k == a {
+            out.push(course_copy(s.courses[b]))
+        } else if k == b {
+            out.push(course_copy(s.courses[a]))
+        } else {
+            out.push(course_copy(s.courses[k]))
+        }
+    }
+    s.courses = out
+}
+
+fn move_course(mut s: State, i: u64, up: bool) {
+    if i >= s.courses.len() { return }
+    let j: Option<u64> = .None
+    if up {
+        let k = i
+        while k > 0 {
+            k -= 1
+            if s.courses[k].term == s.courses[i].term {
+                j = .Some(k)
+                break
+            }
+        }
+    } else {
+        let k = i + 1
+        while k < s.courses.len() {
+            if s.courses[k].term == s.courses[i].term {
+                j = .Some(k)
+                break
+            }
+            k += 1
+        }
+    }
+    match j {
+        .Some(jj) => {
+            swap_courses(mut s, i, jj)
+            if s.sel == i {
+                s.sel = jj
+            } else if s.sel == jj {
+                s.sel = i
+            }
+        }
+        .None => {}
+    }
+}
+
+fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .SelectTerm(ti) => {
+            if ti < s.terms.len() {
+                s.sel_term = ti
+                s.view = View.Home
+                s.dialog = Dialog.None
+            }
+        }
+        .OpenCourse(i) => {
+            if i < s.courses.len() {
+                s.sel = i
+                s.sel_term = s.courses[i].term
+                s.view = View.Course
+                s.open_group = .None
+                s.dialog = Dialog.None
+            }
+        }
+        .ShowHome => s.view = View.Home,
+        .ShowCumulative => {
+            s.view = View.Cumulative
+            s.dialog = Dialog.None
+        }
+        .OpenDialog(d) => {
+            s.dialog = d
+            if d is .NewCourse { s.draft_name = ""; s.draft_credits = "0.50" }
+            if d is .NewTerm { s.draft_name = "" }
+            if d is .EditTerm {
+                if s.sel_term < s.terms.len() { s.draft_name = s.terms[s.sel_term].name.clone() }
+            }
+        }
+        .CloseDialog => s.dialog = Dialog.None,
+        .SetDraftName(value) => s.draft_name = move value,
+        .SetDraftCredits(value) => s.draft_credits = move value,
+        .SaveNewCourse => {
+            let name = s.draft_name.trim()
+            if !name.is_empty() && s.sel_term < s.terms.len() {
+                let cr = s.draft_credits.trim()
+                let credits = if cr.is_empty() { "0.50" } else { cr.clone() }
+                s.courses.push(Course {
+                    name: name.clone(),
+                    credits: credits,
+                    term: s.sel_term,
+                    hidden: false,
+                    overall: "",
+                    groups: [],
+                    items: [],
+                })
+                s.sel = s.courses.len() - 1
+                s.dialog = Dialog.None
+            }
+        }
+        .SaveNewTerm => {
+            let name = s.draft_name.trim()
+            if !name.is_empty() {
+                s.terms.push(Term { name: name.clone(), hidden: false })
+                s.sel_term = s.terms.len() - 1
+                s.view = View.Home
+                s.dialog = Dialog.None
+            }
+        }
+        .SaveTermName => {
+            let name = s.draft_name.trim()
+            if s.sel_term < s.terms.len() && !name.is_empty() {
+                s.terms[s.sel_term].name = name.clone()
+                s.dialog = Dialog.None
+            }
+        }
+        .ConfirmDelete => {
+            match s.dialog {
+                .ConfirmCourse(i) => {
+                    s.undo_terms = s.terms.clone()
+                    s.undo_courses = s.courses.clone()
+                    s.can_undo = true
+                    let _ = drop_course(mut s, i)
+                    s.view = View.Home
+                }
+                .ConfirmTerm(ti) => {
+                    s.undo_terms = s.terms.clone()
+                    s.undo_courses = s.courses.clone()
+                    s.can_undo = true
+                    let _ = drop_term(mut s, ti)
+                    s.view = View.Home
+                }
+                _ => {}
+            }
+            s.dialog = Dialog.None
+        }
+        .Undo => {
+            if s.can_undo {
+                s.terms = s.undo_terms.clone()
+                s.courses = s.undo_courses.clone()
+                s.can_undo = false
+                s.view = View.Home
+            }
+        }
+        .MoveTermUp(ti) => {
+            if ti > 0 {
+                swap_terms(mut s, ti, ti - 1)
+                s.dialog = Dialog.None
+            }
+        }
+        .MoveTermDown(ti) => {
+            if ti + 1 < s.terms.len() {
+                swap_terms(mut s, ti, ti + 1)
+                s.dialog = Dialog.None
+            }
+        }
+        .MoveCourseUp(i) => move_course(mut s, i, true),
+        .MoveCourseDown(i) => move_course(mut s, i, false),
+        .SetWhatif(value) => s.whatif = move value,
+        .ToggleTerm(ti) => {
+            if ti < s.terms.len() { s.terms[ti].hidden = !s.terms[ti].hidden }
+            s.dialog = Dialog.None
+        }
+        .ToggleCourse(i) => {
+            if i < s.courses.len() { s.courses[i].hidden = !s.courses[i].hidden }
+        }
+        .SetCourseName(i, value) => {
+            if i < s.courses.len() { s.courses[i].name = move value }
+        }
+        .SetCredits(i, value) => {
+            if i < s.courses.len() { s.courses[i].credits = move value }
+        }
+        .SetOverall(i, value) => {
+            if i < s.courses.len() { s.courses[i].overall = move value }
+        }
+        .SetTarget(value) => s.target = move value,
+        .ToggleGroup(gi) => {
+            if s.sel < s.courses.len() && gi < s.courses[s.sel].groups.len() {
+                s.open_group = if s.open_group is .Some(g) && g == gi { .None } else { .Some(gi) }
+            }
+        }
+        .AddGroup => {
+            if s.sel < s.courses.len() {
+                s.courses[s.sel].groups.push(Group { name: "New category" })
+                s.open_group = .Some(s.courses[s.sel].groups.len() - 1)
+            }
+        }
+        .DeleteGroup(gi) => {
+            if s.sel < s.courses.len() && gi < s.courses[s.sel].groups.len() {
+                let r = try s.courses[s.sel].groups.remove(gi)
+                if r is .Ok(_) {
+                    let keep: Vec<Item> = []
+                    for it in s.courses[s.sel].items {
+                        if it.group != gi {
+                            let g = if it.group > gi { it.group - 1 } else { it.group }
+                            keep.push(Item {
+                                name: it.name.clone(),
+                                weight: it.weight.clone(),
+                                mark: it.mark.clone(),
+                                group: g,
+                            })
+                        }
+                    }
+                    s.courses[s.sel].items = keep
+                    s.open_group = .None
+                }
+            }
+        }
+        .SetGroupName(gi, value) => {
+            if s.sel < s.courses.len() && gi < s.courses[s.sel].groups.len() {
+                s.courses[s.sel].groups[gi].name = move value
+            }
+        }
+        .AddItem(gi) => {
+            if s.sel < s.courses.len() && gi < s.courses[s.sel].groups.len() {
+                s.courses[s.sel].items.push(Item { name: "", weight: "", mark: "", group: gi })
+            }
+        }
+        .SetItemName(ii, value) => {
+            if s.sel < s.courses.len() && ii < s.courses[s.sel].items.len() {
+                s.courses[s.sel].items[ii].name = move value
+            }
+        }
+        .SetItemWeight(ii, value) => {
+            if s.sel < s.courses.len() && ii < s.courses[s.sel].items.len() {
+                s.courses[s.sel].items[ii].weight = move value
+            }
+        }
+        .SetItemMark(ii, value) => {
+            if s.sel < s.courses.len() && ii < s.courses[s.sel].items.len() {
+                s.courses[s.sel].items[ii].mark = move value
+            }
+        }
+        .DeleteItem(ii) => {
+            if s.sel < s.courses.len() && ii < s.courses[s.sel].items.len() {
+                let r = try s.courses[s.sel].items.remove(ii)
+                if r is .Err(_) { () }
+            }
+        }
+        .ToggleSide => s.side_open = !s.side_open,
+        .Quit => cmds.quit(),
+    }
+    move cmds
+}
+
+fn run_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env } {
+    let out = update(mut s, move msg, move cmds)
+    let _ = save(s)
+    move out
+}
+
+// ---------- look ----------
+
+fn c_bg() -> ui.Color { ui.Color.from_rgb(0xFFFFFFu32, 1.0) }
+fn c_side() -> ui.Color { ui.Color.from_rgb(0xF4F4F4u32, 1.0) }
+fn c_side_sel() -> ui.Color { ui.Color.from_rgb(0xE3E3E3u32, 1.0) }
+fn c_ink() -> ui.Color { ui.Color.from_rgb(0x1B1B1Bu32, 1.0) }
+fn c_body() -> ui.Color { ui.Color.from_rgb(0x3A3A3Au32, 1.0) }
+fn c_muted() -> ui.Color { ui.Color.from_rgb(0x8A8A8Au32, 1.0) }
+fn c_line() -> ui.Color { ui.Color.from_rgb(0xE9E9E9u32, 1.0) }
+fn c_accent() -> ui.Color { ui.Color.from_rgb(0x2F80EDu32, 1.0) }
+fn c_accent_hover() -> ui.Color { ui.Color.from_rgb(0x2A73D8u32, 1.0) }
+fn c_accent_soft() -> ui.Color { ui.Color.from_rgb(0xEAF2FEu32, 1.0) }
+fn c_grey_pill() -> ui.Color { ui.Color.from_rgb(0xEDEDEDu32, 1.0) }
+fn c_grey_pill_hover() -> ui.Color { ui.Color.from_rgb(0xE0E0E0u32, 1.0) }
+fn c_white() -> ui.Color { ui.Color.from_rgb(0xFFFFFFu32, 1.0) }
+fn c_good() -> ui.Color { ui.Color.from_rgb(0x1E9E5Au32, 1.0) }
+fn c_warn() -> ui.Color { ui.Color.from_rgb(0xB45309u32, 1.0) }
+fn c_bad() -> ui.Color { ui.Color.from_rgb(0xDC2626u32, 1.0) }
+
+fn grade_color(g: Option<f64>) -> ui.Color {
+    match g {
+        .Some(x) => {
+            if x >= 80.0 {
+                c_good()
+            } else if x >= 70.0 {
+                c_accent()
+            } else if x >= 60.0 {
+                c_warn()
+            } else {
+                c_bad()
+            }
+        }
+        .None => c_muted(),
+    }
+}
+
+struct Ui {
+    root: ui.StyleId
+    main: ui.StyleId
+    page: ui.StyleId
+    side: ui.StyleId
+    side_title: ui.StyleId
+    side_item: ui.StyleId
+    side_item_sel: ui.StyleId
+    side_ink: ui.StyleId
+    side_ink_sel: ui.StyleId
+    side_muted: ui.StyleId
+    side_link: ui.StyleId
+    tb_title: ui.StyleId
+    icon_btn: ui.StyleId
+    pill_blue: ui.StyleId
+    pill_grey: ui.StyleId
+    pill_ghost: ui.StyleId
+    avg: ui.StyleId
+    h2: ui.StyleId
+    lbl: ui.StyleId
+    body: ui.StyleId
+    muted: ui.StyleId
+    cname: ui.StyleId
+    cmeta: ui.StyleId
+    crow: ui.StyleId
+    card: ui.StyleId
+    grow: ui.StyleId
+    gname: ui.StyleId
+    gw: ui.StyleId
+    hair: ui.StyleId
+    field: ui.StyleId
+    empty_title: ui.StyleId
+    empty_hint: ui.StyleId
+    scrim: ui.StyleId
+    dialog: ui.StyleId
+    dlg_title: ui.StyleId
+    menu_row: ui.StyleId
+    menu_ink: ui.StyleId
+    statcard: ui.StyleId
+    eye_btn: ui.StyleId
+    pill_red: ui.StyleId
+    warn: ui.StyleId
+    ink_dim: ui.StyleId
+    side_ink_dim: ui.StyleId
+}
+
+fn make_ui(mut v: ui.View<Msg>) -> Ui {
+    Ui {
+        root: v.style(ui.Style { bg: .Some(c_bg()) }),
+        main: v.style(ui.Style { bg: .Some(c_bg()) }),
+        page: v.style(ui.Style { pad: ui.Insets.xy(26.0, 8.0) }),
+        side: v.style(ui.Style { bg: .Some(c_side()), pad: ui.Insets.xy(14.0, 16.0) }),
+        side_title: v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(c_ink()) }),
+        side_item: v.style(ui.Style {
+            pad: ui.Insets.xy(10.0, 8.0),
+            radius: 8.0,
+            hover_bg: .Some(c_side_sel()),
+        }),
+        side_item_sel: v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0), radius: 8.0, bg: .Some(c_side_sel()) }),
+        side_ink: v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(c_body()) }),
+        side_ink_sel: v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(c_ink()) }),
+        side_muted: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c_muted()) }),
+        side_link: v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(c_accent()) }),
+        tb_title: v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(c_ink()) }),
+        icon_btn: v.style(ui.Style { pad: ui.Insets.all(8.0), radius: 8.0, hover_bg: .Some(c_accent_soft()) }),
+        pill_blue: v.style(ui.Style {
+            bg: .Some(c_accent()),
+            hover_bg: .Some(c_accent_hover()),
+            radius: 20.0,
+            pad: ui.Insets.xy(20.0, 11.0),
+            color: .Some(c_white()),
+            font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD),
+        }),
+        pill_grey: v.style(ui.Style {
+            bg: .Some(c_grey_pill()),
+            hover_bg: .Some(c_grey_pill_hover()),
+            radius: 20.0,
+            pad: ui.Insets.xy(20.0, 11.0),
+            color: .Some(c_ink()),
+            font: ui.Font.sized(14.0, ui.FACE_MEDIUM),
+        }),
+        pill_ghost: v.style(ui.Style {
+            radius: 20.0,
+            pad: ui.Insets.xy(14.0, 9.0),
+            color: .Some(c_muted()),
+            hover_bg: .Some(c_grey_pill()),
+            font: ui.Font.sized(13.5, ui.FACE_MEDIUM),
+        }),
+        avg: v.style(ui.Style { font: ui.Font.sized(21.0, ui.FACE_SEMIBOLD), color: .Some(c_ink()) }),
+        h2: v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(c_ink()) }),
+        lbl: v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(c_muted()) }),
+        body: v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(c_body()) }),
+        muted: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c_muted()) }),
+        cname: v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(c_ink()) }),
+        cmeta: v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(c_muted()) }),
+        crow: v.style(ui.Style {
+            pad: ui.Insets.xy(18.0, 14.0),
+            radius: 14.0,
+            border_w: 1.0,
+            border: .Some(c_line()),
+            hover_bg: .Some(c_accent_soft()),
+        }),
+        card: v.style(ui.Style {
+            bg: .Some(c_bg()),
+            radius: 14.0,
+            border_w: 1.0,
+            border: .Some(c_line()),
+        }),
+        grow: v.style(ui.Style { pad: ui.Insets.xy(16.0, 12.0), radius: 14.0, hover_bg: .Some(c_accent_soft()) }),
+        gname: v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_MEDIUM), color: .Some(c_ink()) }),
+        gw: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c_muted()) }),
+        hair: v.style(ui.Style { bg: .Some(c_line()) }),
+        field: v.style(ui.Style {
+            bg: .Some(c_bg()),
+            border_w: 1.0,
+            border: .Some(c_line()),
+            radius: 10.0,
+            color: .Some(c_ink()),
+            font: ui.Font.sized(14.0, ui.FACE_REGULAR),
+            pad: ui.Insets.xy(12.0, 7.0),
+        }),
+        empty_title: v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD), color: .Some(c_ink()) }),
+        empty_hint: v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(c_muted()) }),
+        scrim: v.style(ui.Style {
+            overlay: true,
+            bg: .Some(ui.Color.from_rgb(0x000000u32, 0.45)),
+        }),
+        dialog: v.style(ui.Style {
+            bg: .Some(c_white()),
+            radius: 16.0,
+            pad: ui.Insets.all(22.0),
+            border_w: 1.0,
+            border: .Some(c_line()),
+        }),
+        dlg_title: v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(c_ink()) }),
+        menu_row: v.style(ui.Style {
+            pad: ui.Insets.xy(14.0, 12.0),
+            radius: 10.0,
+            hover_bg: .Some(c_accent_soft()),
+        }),
+        menu_ink: v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(c_ink()) }),
+        pill_red: v.style(ui.Style {
+            bg: .Some(c_bad()),
+            hover_bg: .Some(ui.Color.from_rgb(0xB91C1Cu32, 1.0)),
+            radius: 20.0,
+            pad: ui.Insets.xy(20.0, 11.0),
+            color: .Some(c_white()),
+            font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD),
+        }),
+        warn: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(c_warn()) }),
+        eye_btn: v.style(ui.Style {
+            pad: ui.Insets.all(4.0),
+            radius: 6.0,
+            hover_bg: .Some(c_accent_soft()),
+        }),
+        ink_dim: v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(c_muted()) }),
+        side_ink_dim: v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(c_muted()) }),
+        statcard: v.style(ui.Style {
+            bg: .Some(c_bg()),
+            radius: 14.0,
+            border_w: 1.0,
+            border: .Some(c_line()),
+            pad: ui.Insets.all(16.0),
+        }),
+    }
+}
+
+// ---------- icons ----------
+
+fn icon_stroke() -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width: 1.8, ink: c_ink(), caps: ui.CAP_ROUND }
+}
+
+fn icon(mut v: ui.View<Msg>, key: str, kind: str) {
+    let st = icon_stroke()
+    v.canvas(key, ui.Size { w: 18.0, h: 18.0 }) { mut c, _ =>
+        if kind == "plus" {
+            c.line(ui.canvas.Pt.new(9.0, 3.5), ui.canvas.Pt.new(9.0, 14.5), st)
+            c.line(ui.canvas.Pt.new(3.5, 9.0), ui.canvas.Pt.new(14.5, 9.0), st)
+        } else if kind == "menu" {
+            c.line(ui.canvas.Pt.new(3.0, 5.0), ui.canvas.Pt.new(15.0, 5.0), st)
+            c.line(ui.canvas.Pt.new(3.0, 9.0), ui.canvas.Pt.new(15.0, 9.0), st)
+            c.line(ui.canvas.Pt.new(3.0, 13.0), ui.canvas.Pt.new(15.0, 13.0), st)
+        } else if kind == "close" {
+            c.line(ui.canvas.Pt.new(4.5, 4.5), ui.canvas.Pt.new(13.5, 13.5), st)
+            c.line(ui.canvas.Pt.new(13.5, 4.5), ui.canvas.Pt.new(4.5, 13.5), st)
+        } else if kind == "edit" {
+            c.line(ui.canvas.Pt.new(4.0, 14.0), ui.canvas.Pt.new(12.5, 5.5), st)
+            c.line(ui.canvas.Pt.new(11.0, 4.0), ui.canvas.Pt.new(14.0, 7.0), st)
+        } else if kind == "back" {
+            c.line(ui.canvas.Pt.new(11.0, 4.0), ui.canvas.Pt.new(6.0, 9.0), st)
+            c.line(ui.canvas.Pt.new(6.0, 9.0), ui.canvas.Pt.new(11.0, 14.0), st)
+        } else if kind == "eye" {
+            c.quad_bezier(ui.canvas.Pt.new(2.0, 9.0), ui.canvas.Pt.new(9.0, 1.5), ui.canvas.Pt.new(16.0, 9.0), st)
+            c.quad_bezier(ui.canvas.Pt.new(16.0, 9.0), ui.canvas.Pt.new(9.0, 16.5), ui.canvas.Pt.new(2.0, 9.0), st)
+            c.arc(ui.canvas.Pt.new(9.0, 9.0), 2.6, 0.0, 6.2832, st)
+        } else if kind == "eye_off" {
+            c.quad_bezier(ui.canvas.Pt.new(2.0, 9.0), ui.canvas.Pt.new(9.0, 1.5), ui.canvas.Pt.new(16.0, 9.0), st)
+            c.quad_bezier(ui.canvas.Pt.new(16.0, 9.0), ui.canvas.Pt.new(9.0, 16.5), ui.canvas.Pt.new(2.0, 9.0), st)
+            c.arc(ui.canvas.Pt.new(9.0, 9.0), 2.6, 0.0, 6.2832, st)
+            c.line(ui.canvas.Pt.new(3.0, 15.0), ui.canvas.Pt.new(15.0, 3.0), st)
+        } else if kind == "side" {
+            c.line(ui.canvas.Pt.new(3.0, 4.0), ui.canvas.Pt.new(15.0, 4.0), st)
+            c.line(ui.canvas.Pt.new(15.0, 4.0), ui.canvas.Pt.new(15.0, 14.0), st)
+            c.line(ui.canvas.Pt.new(15.0, 14.0), ui.canvas.Pt.new(3.0, 14.0), st)
+            c.line(ui.canvas.Pt.new(3.0, 14.0), ui.canvas.Pt.new(3.0, 4.0), st)
+            c.line(ui.canvas.Pt.new(7.5, 4.0), ui.canvas.Pt.new(7.5, 14.0), st)
+        }
+    }
+}
+
+fn icon_btn(u: Ui, mut v: ui.View<Msg>, key: str, kind: str, move msg: Msg) {
+    v.row(key, ui.Box { gap: 0.0, align: .Center, justify: .Center, style: u.icon_btn }) { mut v =>
+        v.on_click(move msg)
+        icon(mut v, "ic", kind)
+    }
+}
+
+// ---------- pieces ----------
+
+fn draw_empty(u: Ui, title: str, hint: str, mut v: ui.View<Msg>) {
+    v.col("empty", ui.Box { gap: 10.0, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.text("et", title, u.empty_title)
+        v.text("eh", hint, u.empty_hint)
+    }
+}
+
+fn draw_topbar(u: Ui, s: State, narrow: bool, title: str, mut v: ui.View<Msg>) {
+    v.row("tbar", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 12.0) }) { mut v =>
+        v.row("tbl", ui.Box { gap: 4.0, align: .Center, w: ui.Sizing.fixed(180.0) }) { mut v =>
+            if narrow {
+                icon_btn(u, mut v, "sidebtn", "side", .ToggleSide)
+            }
+            if s.view == View.Home {
+                if s.terms.len() > 0 {
+                    icon_btn(u, mut v, "addbtn", "plus", .OpenDialog(Dialog.NewCourse))
+                }
+            } else {
+                icon_btn(u, mut v, "backbtn", "back", .ShowHome)
+            }
+        }
+        v.col("tbc", ui.Box { gap: 0.0, w: .Fill, align: .Center }) { mut v =>
+            v.text("ttl", title, u.tb_title)
+        }
+        v.row("tbr", ui.Box { gap: 4.0, align: .Center, w: ui.Sizing.fixed(180.0), justify: .End }) { mut v =>
+            if s.view == View.Home && s.terms.len() > 0 {
+                icon_btn(u, mut v, "editbtn", "edit", .OpenDialog(Dialog.EditTerm))
+                icon_btn(u, mut v, "menubtn", "menu", .OpenDialog(Dialog.TermMenu))
+            } else if s.view == View.Course {
+                icon_btn(u, mut v, "menubtn", "menu", .OpenDialog(Dialog.TermMenu))
+            }
+            icon_btn(u, mut v, "closebtn", "close", .Quit)
+        }
+    }
+}
+
+fn draw_sidebar(u: Ui, s: State, mut v: ui.View<Msg>) {
+    v.col("side", ui.Box { gap: 6.0, w: ui.Sizing.fixed(270.0), h: .Fill, style: u.side }) { mut v =>
+        v.text("stitle", "Gradebook", u.side_title)
+        let cum_on = s.view == View.Cumulative
+        let all = totals(s.courses, s.terms, "", .None, false)
+        v.row("cumitem", ui.Box { gap: 8.0, align: .Center, style: if cum_on { u.side_item_sel } else { u.side_item } }) { mut v =>
+            v.on_click(.ShowCumulative)
+            v.text("n", "Cumulative", if cum_on { u.side_ink_sel } else { u.side_ink })
+            v.space()
+            v.text("a", opt_pct(average(all)), u.side_muted)
+        }
+        v.scroll("terms", ui.Box { gap: 2.0, w: .Fill, h: .Fill }) { mut v =>
+            for ti in 0..s.terms.len() {
+                let on = s.sel_term == ti && s.view != View.Cumulative
+                let avg = average(totals(s.courses, s.terms, "", .Some(ti), false))
+                let th = s.terms[ti].hidden
+                v.row("t ${ti}", ui.Box { gap: 6.0, align: .Center, style: if on { u.side_item_sel } else { u.side_item } }) { mut v =>
+                    v.on_click(.SelectTerm(ti))
+                    let ns = if th { u.side_ink_dim } else if on { u.side_ink_sel } else { u.side_ink }
+                    v.text("n", s.terms[ti].name, ns)
+                    v.space()
+                    v.text("a", opt_pct(avg), u.side_muted)
+                    v.row("eye ${ti}", ui.Box { gap: 0.0, align: .Center, justify: .Center, style: u.eye_btn }) { mut v =>
+                        v.on_click(.ToggleTerm(ti))
+                        icon(mut v, "ic", if th { "eye_off" } else { "eye" })
+                    }
+                }
+            }
+        }
+        v.row("addterm", ui.Box { gap: 6.0, align: .Center, style: u.side_item }) { mut v =>
+            v.on_click(.OpenDialog(Dialog.NewTerm))
+            v.text("t", "+  Add term", u.side_link)
+        }
+    }
+}
+
+fn draw_course_row(u: Ui, s: State, i: u64, mut v: ui.View<Msg>) {
+    let c = s.courses[i]
+    let g = course_value(c)
+    let gs = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(grade_color(g)) })
+    let nm = if c.name.is_empty() { "(no name)" } else { c.name.clone() }
+    let extra = if c.hidden { " · hidden" } else { "" }
+    v.row("c ${i}", ui.Box { gap: 10.0, align: .Center, style: u.crow }) { mut v =>
+        v.on_click(.OpenCourse(i))
+        v.col("cl", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("n", nm, if c.hidden { u.ink_dim } else { u.cname })
+            v.text("m", "${c.credits} credits · ${c.items.len()} assessments${extra}", u.cmeta)
+        }
+        v.space()
+        v.text("g", opt_pct(g), gs)
+        v.row("eye ${i}", ui.Box { gap: 0.0, align: .Center, justify: .Center, style: u.eye_btn }) { mut v =>
+            v.on_click(.ToggleCourse(i))
+            icon(mut v, "ic", if c.hidden { "eye_off" } else { "eye" })
+        }
+    }
+}
+
+fn draw_home(u: Ui, s: State, narrow: bool, mut v: ui.View<Msg>) {
+    let ti = if s.sel_term < s.terms.len() { s.sel_term } else { 0 }
+    let title = if s.terms.len() > 0 { s.terms[ti].name.clone() } else { "Gradebook" }
+    v.col("main", ui.Box { gap: 0.0, w: .Fill, h: .Fill, style: u.main }) { mut v =>
+        draw_topbar(u, s, narrow, title, mut v)
+        v.col("page", ui.Box { gap: 14.0, w: .Fill, h: .Fill, style: u.page }) { mut v =>
+            if s.terms.len() == 0 {
+                draw_empty(u, "No Terms", "Add a term from the sidebar to start.", mut v)
+            } else {
+                let avg = average(totals(s.courses, s.terms, "", .Some(ti), false))
+                v.row("head", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                    v.text("avg", "Average: ${opt_pct(avg)}", u.avg)
+                    if s.can_undo {
+                        v.button_styled("undo", "Undo delete", u.pill_ghost, .Undo)
+                    }
+                    v.space()
+                    v.button_styled("newc", "New Course...", u.pill_blue, .OpenDialog(Dialog.NewCourse))
+                }
+                let tproj = totals(s.courses, s.terms, "", .Some(ti), true)
+                let ttgt = parse_num(s.target) ?? 70.0
+                v.text("tneed", "This term: ${need_line(needed(tproj, ttgt), tproj)}", u.muted)
+                if term_count(s.courses, ti) == 0 {
+                    draw_empty(u, "No Courses", "Add courses using the \"+\" button in the top left corner.", mut v)
+                } else {
+                    v.scroll("list", ui.Box { gap: 8.0, w: .Fill, h: .Fill }) { mut v =>
+                        for i in 0..s.courses.len() {
+                            if s.courses[i].term == ti {
+                                draw_course_row(u, s, i, mut v)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_group(u: Ui, s: State, c: Course, gi: u64, mut v: ui.View<Msg>) {
+    let g = c.groups[gi]
+    let gs = group_stats(c, gi)
+    let open = s.open_group is .Some(o) && o == gi
+    let gname = if g.name.is_empty() { "Category" } else { g.name.clone() }
+    let spec_name = ui.FieldSpec { w: ui.Sizing.fixed(190.0), h: ui.Sizing.fixed(38.0), style: u.field }
+    let spec_w = ui.FieldSpec { w: ui.Sizing.fixed(80.0), h: ui.Sizing.fixed(38.0), style: u.field }
+    let spec_m = ui.FieldSpec { w: ui.Sizing.fixed(80.0), h: ui.Sizing.fixed(38.0), style: u.field }
+
+    v.col("grp ${gi}", ui.Box { gap: 0.0, w: .Fill, style: u.card }) { mut v =>
+        v.row("gh", ui.Box { gap: 10.0, align: .Center, style: u.grow }) { mut v =>
+            v.on_click(.ToggleGroup(gi))
+            v.col("gl", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("gn", gname, u.gname)
+                v.text("gm", "${gs.graded_n} of ${gs.total_n} graded · ${opt_pct(group_avg(gs))}", u.cmeta)
+            }
+            v.space()
+            v.text("gw", "${fmt1(gs.total_w)}%", u.gw)
+        }
+        if open {
+            v.rect("hair", ui.Box { h: ui.Sizing.fixed(1.0), w: .Fill, style: u.hair })
+            v.col("gb", ui.Box { gap: 8.0, w: .Fill, pad: ui.Insets.all(14.0) }) { mut v =>
+                v.row("grow2", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.field("gnm", "Category name", g.name, spec_name) { move value =>
+                        .SetGroupName(gi, move value)
+                    }
+                    v.space()
+                    v.button_styled("delg", "Delete category", u.pill_ghost, .DeleteGroup(gi))
+                }
+                for ii in 0..c.items.len() {
+                    let it = c.items[ii]
+                    if it.group == gi {
+                        v.row("it ${ii}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            v.field("iname", "Assessment", it.name, spec_name) { move value =>
+                                .SetItemName(ii, move value)
+                            }
+                            v.field("iw", "Weight", it.weight, spec_w) { move value =>
+                                .SetItemWeight(ii, move value)
+                            }
+                            v.field("im", "Mark", it.mark, spec_m) { move value =>
+                                .SetItemMark(ii, move value)
+                            }
+                            v.space()
+                            v.button_styled("deli", "x", u.pill_ghost, .DeleteItem(ii))
+                        }
+                    }
+                }
+                v.row("addrow", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.button_styled("additem", "+ Add assessment", u.pill_ghost, .AddItem(gi))
+                }
+                let nx = next_item(c, gi)
+                if nx is .Some(ni) {
+                    let it = c.items[ni]
+                    let w = parse_num(it.weight) ?? 0.0
+                    let nm = if it.name.is_empty() { "the next one" } else { it.name.clone() }
+                    let box = if w > 0.0 {
+                        let v60 = fmt1(whatif(stats(c), w, 60.0))
+                        let v70 = fmt1(whatif(stats(c), w, 70.0))
+                        let v85 = fmt1(whatif(stats(c), w, 85.0))
+                        let v100 = fmt1(whatif(stats(c), w, 100.0))
+                        "On the next one: ${nm} (${fmt1(w)}%). 60 gives ${v60} · 70 gives ${v70} · 85 gives ${v85} · 100 gives ${v100}."
+                    } else {
+                        "On the next one: ${nm}. Give it a weight to see the what-if."
+                    }
+                    v.text("whatif", box, u.muted)
+                }
+            }
+        }
+    }
+}
+
+fn draw_course(u: Ui, s: State, narrow: bool, mut v: ui.View<Msg>) {
+    let c = s.courses[s.sel]
+    let st = stats(c)
+    let grade = course_value(c)
+    let tgt = parse_num(s.target) ?? 70.0
+    let need = course_need(c, tgt)
+    let nm = if c.name.is_empty() { "(no name)" } else { c.name.clone() }
+    let spec_full = ui.FieldSpec { w: ui.Sizing.Fill, h: ui.Sizing.fixed(44.0), style: u.field }
+    let spec_small = ui.FieldSpec { w: ui.Sizing.fixed(120.0), h: ui.Sizing.fixed(42.0), style: u.field }
+
+    v.col("main", ui.Box { gap: 0.0, w: .Fill, h: .Fill, style: u.main }) { mut v =>
+        draw_topbar(u, s, narrow, nm, mut v)
+        v.col("page", ui.Box { gap: 14.0, w: .Fill, h: .Fill, style: u.page }) { mut v =>
+            v.row("head", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                let gs = v.style(ui.Style {
+                    font: ui.Font.sized(21.0, ui.FACE_SEMIBOLD),
+                    color: .Some(grade_color(grade)),
+                })
+                v.text("avg", "Average: ${opt_pct(grade)}", gs)
+                v.space()
+                v.button_styled("newg", "New Category...", u.pill_blue, .AddGroup)
+            }
+            v.col("fname", ui.Box { gap: 4.0, w: .Fill }) { mut v =>
+                v.text("l", "COURSE NAME", u.lbl)
+                v.field("cname", "e.g. Calculus I", c.name, spec_full) { move value =>
+                    .SetCourseName(s.sel, move value)
+                }
+            }
+            v.row("frow", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                v.col("fc", ui.Box { gap: 4.0 }) { mut v =>
+                    v.text("l", "CREDITS", u.lbl)
+                    v.field("credits", "0.50", c.credits, spec_small) { move value =>
+                        .SetCredits(s.sel, move value)
+                    }
+                }
+                v.col("fo", ui.Box { gap: 4.0 }) { mut v =>
+                    v.text("l", "OVERALL GRADE", u.lbl)
+                    v.field("overall", "e.g. 78", c.overall, spec_small) { move value =>
+                        .SetOverall(s.sel, move value)
+                    }
+                }
+                v.col("fp", ui.Box { gap: 4.0, w: .Fill }) { mut v =>
+                    v.text("l", "PROGRESS", u.lbl)
+                    ui.kit.progress_bar(mut v, "prog", (st.graded_w / 100.0).to_f32(), 0.0, .Light)
+                    v.text("pt", "${fmt1(st.graded_w)}% of the weight graded · ${st.graded_n} of ${st.total_n} assessments", u.cmeta)
+                }
+            }
+            v.text("needline", course_need_line(need, st, tgt), u.body)
+            if st.total_w > 0.0 && std.f64.abs(st.total_w - 100.0) > 0.01 {
+                v.text("warn", "Assessment weights add to ${fmt1(st.total_w)}%, not 100%. The grade is scaled to them.", u.warn)
+            }
+            if st.graded_w > 0.0 {
+                v.text("ovhint", "The overall grade box is ignored while assessments are graded.", u.muted)
+            }
+            v.row("chead", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.text("ch", "Course Categories", u.h2)
+                v.space()
+                v.button_styled("addg2", "+  Add", u.pill_ghost, .AddGroup)
+            }
+            v.scroll("groups", ui.Box { gap: 8.0, w: .Fill, h: .Fill }) { mut v =>
+                for gi in 0..c.groups.len() {
+                    draw_group(u, s, c, gi, mut v)
+                }
+                if c.groups.len() == 0 {
+                    v.text("nogroups", "No categories yet. Add one to weigh the assessments.", u.muted)
+                }
+            }
+            v.row("cfoot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                let hide_label = if c.hidden { "Show course" } else { "Hide course" }
+                v.button_styled("hidec", hide_label, u.pill_ghost, .ToggleCourse(s.sel))
+                v.button_styled("mup", "Move up", u.pill_ghost, .MoveCourseUp(s.sel))
+                v.button_styled("mdown", "Move down", u.pill_ghost, .MoveCourseDown(s.sel))
+                v.space()
+                v.button_styled("delc", "Delete course", u.pill_ghost, .OpenDialog(.ConfirmCourse(s.sel)))
+            }
+        }
+    }
+}
+
+fn term_credits(courses: Vec<Course>, ti: u64) -> f64 {
+    let cr = 0.0
+    for c in courses {
+        if c.term == ti { cr += parse_num(c.credits) ?? 0.0 }
+    }
+    cr
+}
+
+fn course_status(courses: Vec<Course>, terms: Vec<Term>, i: u64) -> str {
+    let c = courses[i]
+    if c.hidden { return "hidden" }
+    if term_hidden(terms, c) { return "term hidden" }
+    if course_value(c) is .None { return "not taken yet: credits left" }
+    if is_best(courses, terms, i) { return "counts" }
+    "retake: the higher grade counts"
+}
+
+struct Card {
+    value: str
+    label: str
+    note: str
+}
+
+fn stat_box(u: Ui, mut v: ui.View<Msg>, key: str, c: Card) {
+    v.col(key, ui.Box { gap: 2.0, w: ui.Sizing.fixed(220.0), style: u.statcard }) { mut v =>
+        v.text("l", c.label, u.lbl)
+        v.text("v", c.value, u.h2)
+        v.text("n", c.note, u.cmeta)
+    }
+}
+
+fn draw_cum_row(u: Ui, s: State, i: u64, mut v: ui.View<Msg>) {
+    let c = s.courses[i]
+    let g = course_value(c)
+    let st = course_status(s.courses, s.terms, i)
+    let cr = parse_num(c.credits) ?? 0.0
+    let nm = if c.name.is_empty() { "(no name)" } else { c.name.clone() }
+    let pts = match g {
+        .Some(x) => "${fmt1(cr * x)} pts",
+        .None => "—",
+    }
+    let gs = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(grade_color(g)) })
+    v.row("cr ${i}", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
+        v.on_click(.OpenCourse(i))
+        v.col("cl", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("n", nm, u.cname)
+            v.text("st", st, u.cmeta)
+        }
+        v.space()
+        v.text("crc", "${fmt2(cr)} cr", u.cmeta)
+        v.text("g", opt_pct(g), gs)
+        v.text("p", pts, u.cmeta)
+    }
+}
+
+fn draw_term_block(u: Ui, s: State, ti: u64, mut v: ui.View<Msg>) {
+    let tm = s.terms[ti]
+    let avg = average(totals(s.courses, s.terms, "", .Some(ti), false))
+    let n = term_count(s.courses, ti)
+    v.col("tb ${ti}", ui.Box { gap: 6.0, w: .Fill }) { mut v =>
+        v.row("th ${ti}", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text("tn", tm.name, u.h2)
+            v.text("tm", "${n} courses · average ${opt_pct(avg)}", u.cmeta)
+            v.space()
+            v.text("tc", "${fmt2(term_credits(s.courses, ti))} credits", u.cmeta)
+        }
+        if n == 0 {
+            v.text("none", "No courses in this term.", u.muted)
+        } else {
+            v.col("tl ${ti}", ui.Box { gap: 0.0, w: .Fill, style: u.card }) { mut v =>
+                for i in 0..s.courses.len() {
+                    if s.courses[i].term == ti {
+                        draw_cum_row(u, s, i, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_cumulative(u: Ui, s: State, narrow: bool, mut v: ui.View<Msg>) {
+    let all = totals(s.courses, s.terms, "", .None, false)
+    let proj = totals(s.courses, s.terms, "", .None, true)
+    let tgt = parse_num(s.target) ?? 70.0
+    let spec_t = ui.FieldSpec { w: ui.Sizing.fixed(96.0), h: ui.Sizing.fixed(42.0), style: u.field }
+    v.col("main", ui.Box { gap: 0.0, w: .Fill, h: .Fill, style: u.main }) { mut v =>
+        draw_topbar(u, s, narrow, "Cumulative Breakdown", mut v)
+        v.col("page", ui.Box { gap: 12.0, w: .Fill, h: .Fill, style: u.page }) { mut v =>
+            v.row("chead", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.text("avg", "Cumulative average: ${opt_pct(average(all))}", u.avg)
+                v.space()
+                v.text("tl", "TARGET", u.lbl)
+                v.field("target", "80", s.target, spec_t) { move value => .SetTarget(move value) }
+            }
+            v.col("lines", ui.Box { gap: 4.0, w: .Fill }) { mut v =>
+                v.text("need", need_line(needed(proj, tgt), proj), u.body)
+            }
+            v.row("wrow", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.text("wl", "WHAT IF", u.lbl)
+                v.field("whatif", "e.g. 85", s.whatif, spec_t) { move value => .SetWhatif(move value) }
+                let wtext = match parse_num(s.whatif) {
+                    .Some(g) => "At ${fmt1(g)}% on the ${fmt2(proj.left_credits)} credits left: final cumulative ${opt_pct(whatif_final(proj, g))}.",
+                    .None => "Type a grade to see the final cumulative.",
+                }
+                v.text("wr", wtext, u.body)
+            }
+            v.row("stats", ui.Box { gap: 10.0 }) { mut v =>
+                stat_box(u, mut v, "s1", Card { value: fmt2(all.graded_credits), label: "GRADED CREDITS", note: "${all.graded_count} courses" })
+                stat_box(u, mut v, "s2", Card { value: fmt2(all.left_credits), label: "CREDITS LEFT", note: "${all.left_count} courses" })
+                stat_box(u, mut v, "s3", Card { value: fmt1(all.points), label: "POINTS", note: "sum of credits x grade" })
+            }
+            v.scroll("terms", ui.Box { gap: 14.0, w: .Fill, h: .Fill }) { mut v =>
+                for ti in 0..s.terms.len() {
+                    draw_term_block(u, s, ti, mut v)
+                }
+            }
+            v.text("rules", "Only the highest grade of a repeated course counts. Hidden courses and hidden terms are left out. A blank grade counts as credits left.", u.muted)
+        }
+    }
+}
+
+// ---------- dialogs ----------
+
+fn dialog_header(u: Ui, title: str, cancel_label: str, save_label: str, move save_msg: Msg, mut v: ui.View<Msg>) {
+    v.row("dhdr", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        v.button_styled("cancel", cancel_label, u.pill_grey, .CloseDialog)
+        v.col("dt", ui.Box { gap: 0.0, w: .Fill, align: .Center }) { mut v =>
+            v.text("dtt", title, u.dlg_title)
+        }
+        v.button_styled("save", save_label, u.pill_blue, move save_msg)
+    }
+}
+
+fn draw_new_course(u: Ui, s: State, mut v: ui.View<Msg>) {
+    let spec_full = ui.FieldSpec { w: ui.Sizing.Fill, h: ui.Sizing.fixed(44.0), style: u.field }
+    let spec_small = ui.FieldSpec { w: ui.Sizing.fixed(140.0), h: ui.Sizing.fixed(44.0), style: u.field }
+    let term_name = if s.sel_term < s.terms.len() { s.terms[s.sel_term].name.clone() } else { "" }
+    dialog_header(u, "New Course", "Cancel", "Save", .SaveNewCourse, mut v)
+    v.col("f1", ui.Box { gap: 4.0, w: .Fill }) { mut v =>
+        v.text("l", "COURSE NAME", u.lbl)
+        v.field("dn", "e.g. Calculus I", s.draft_name, spec_full) { move value => .SetDraftName(move value) }
+    }
+    v.col("f2", ui.Box { gap: 4.0, w: .Fill }) { mut v =>
+        v.text("l", "CREDITS", u.lbl)
+        v.field("dc", "0.50", s.draft_credits, spec_small) { move value => .SetDraftCredits(move value) }
+    }
+    if s.draft_name.trim().is_empty() {
+        v.text("dneed", "Enter a course name first.", u.warn)
+    }
+    v.text("dhint", "It goes into ${term_name}.", u.muted)
+}
+
+fn draw_new_term(u: Ui, s: State, mut v: ui.View<Msg>) {
+    let spec_full = ui.FieldSpec { w: ui.Sizing.Fill, h: ui.Sizing.fixed(44.0), style: u.field }
+    dialog_header(u, "New Term", "Cancel", "Save", .SaveNewTerm, mut v)
+    v.col("f1", ui.Box { gap: 4.0, w: .Fill }) { mut v =>
+        v.text("l", "TERM NAME", u.lbl)
+        v.field("dn", "e.g. Winter 2027", s.draft_name, spec_full) { move value => .SetDraftName(move value) }
+        if s.draft_name.trim().is_empty() {
+            v.text("dneed", "Enter a term name first.", u.warn)
+        }
+    }
+}
+
+fn draw_edit_term(u: Ui, s: State, mut v: ui.View<Msg>) {
+    let spec_full = ui.FieldSpec { w: ui.Sizing.Fill, h: ui.Sizing.fixed(44.0), style: u.field }
+    dialog_header(u, "Edit Term", "Cancel", "Save", .SaveTermName, mut v)
+    v.col("f1", ui.Box { gap: 4.0, w: .Fill }) { mut v =>
+        v.text("l", "TERM NAME", u.lbl)
+        v.field("dn", "e.g. Winter 2027", s.draft_name, spec_full) { move value => .SetDraftName(move value) }
+        if s.draft_name.trim().is_empty() {
+            v.text("dneed", "Enter a term name first.", u.warn)
+        }
+    }
+}
+
+fn draw_targets(u: Ui, s: State, mut v: ui.View<Msg>) {
+    let spec_full = ui.FieldSpec { w: ui.Sizing.fixed(140.0), h: ui.Sizing.fixed(44.0), style: u.field }
+    let proj = totals(s.courses, s.terms, "", .None, true)
+    let tgt = parse_num(s.target) ?? 70.0
+    dialog_header(u, "Targets", "Close", "Close", .CloseDialog, mut v)
+    v.col("t1", ui.Box { gap: 4.0, w: .Fill }) { mut v =>
+        v.text("l", "OVERALL TARGET", u.lbl)
+        v.field("target", "70", s.target, spec_full) { move value => .SetTarget(move value) }
+        v.text("a1", need_line(needed(proj, tgt), proj), u.muted)
+    }
+}
+
+fn menu_item(u: Ui, mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    v.row(key, ui.Box { gap: 8.0, align: .Center, style: u.menu_row }) { mut v =>
+        v.on_click(move msg)
+        v.text("t", label, u.menu_ink)
+    }
+}
+
+fn draw_term_menu(u: Ui, s: State, mut v: ui.View<Msg>) {
+    let ti = if s.sel_term < s.terms.len() { s.sel_term } else { 0 }
+    let hidden = s.sel_term < s.terms.len() && s.terms[ti].hidden
+    let toggle_label = if hidden { "Show term" } else { "Hide term" }
+    dialog_header(u, "Term", "Close", "Targets", .OpenDialog(Dialog.Targets), mut v)
+    menu_item(u, mut v, "m_targets", "Targets...", .OpenDialog(Dialog.Targets))
+    menu_item(u, mut v, "m_rename", "Rename term", .OpenDialog(Dialog.EditTerm))
+    menu_item(u, mut v, "m_toggle", toggle_label, .ToggleTerm(ti))
+    menu_item(u, mut v, "m_newterm", "Add term", .OpenDialog(Dialog.NewTerm))
+    menu_item(u, mut v, "m_delete", "Delete term", .OpenDialog(.ConfirmTerm(ti)))
+    menu_item(u, mut v, "m_up", "Move term up", .MoveTermUp(ti))
+    menu_item(u, mut v, "m_down", "Move term down", .MoveTermDown(ti))
+}
+
+fn draw_confirm_course(u: Ui, s: State, i: u64, mut v: ui.View<Msg>) {
+    let nm = if i < s.courses.len() { s.courses[i].name.clone() } else { "This course" }
+    v.row("dhdr", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        v.button_styled("cancel", "Cancel", u.pill_grey, .CloseDialog)
+        v.col("dt", ui.Box { gap: 0.0, w: .Fill, align: .Center }) { mut v =>
+            v.text("dtt", "Delete course", u.dlg_title)
+        }
+        v.button_styled("del", "Delete", u.pill_red, .ConfirmDelete)
+    }
+    v.text("msg", "${nm} and its assessments will be removed. You can undo straight after.", u.muted)
+}
+
+fn draw_confirm_term(u: Ui, s: State, ti: u64, mut v: ui.View<Msg>) {
+    let nm = if ti < s.terms.len() { s.terms[ti].name.clone() } else { "This term" }
+    let n = if ti < s.terms.len() { term_count(s.courses, ti) } else { 0 }
+    v.row("dhdr", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        v.button_styled("cancel", "Cancel", u.pill_grey, .CloseDialog)
+        v.col("dt", ui.Box { gap: 0.0, w: .Fill, align: .Center }) { mut v =>
+            v.text("dtt", "Delete term", u.dlg_title)
+        }
+        v.button_styled("del", "Delete", u.pill_red, .ConfirmDelete)
+    }
+    v.text("msg", "${nm} and its ${n} courses will be removed. You can undo straight after.", u.muted)
+}
+
+fn draw_dialog(u: Ui, s: State, mut v: ui.View<Msg>) {
+    v.col("dlg", ui.Box { gap: 0.0, w: .Fill, h: .Fill, align: .Center, justify: .Center, style: u.scrim }) { mut v =>
+        v.col("card", ui.Box { gap: 14.0, w: ui.Sizing.fixed(540.0), style: u.dialog }) { mut v =>
+            if s.dialog == Dialog.NewCourse {
+                draw_new_course(u, s, mut v)
+            } else if s.dialog == Dialog.NewTerm {
+                draw_new_term(u, s, mut v)
+            } else if s.dialog == Dialog.EditTerm {
+                draw_edit_term(u, s, mut v)
+            } else if s.dialog == Dialog.Targets {
+                draw_targets(u, s, mut v)
+            } else if s.dialog == Dialog.TermMenu {
+                draw_term_menu(u, s, mut v)
+            } else if s.dialog is .ConfirmCourse(i) {
+                draw_confirm_course(u, s, i, mut v)
+            } else if s.dialog is .ConfirmTerm(ti) {
+                draw_confirm_term(u, s, ti, mut v)
+            }
+        }
+    }
+}
+
+// ---------- root ----------
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let u = make_ui(mut v)
+    let narrow = v.width() < 900.0
+    let show_side = !narrow || s.side_open
+    v.col("root", ui.Box { gap: 0.0, h: .Fill, style: u.root }) { mut v =>
+        v.row("body", ui.Box { gap: 0.0, w: .Fill, h: .Fill }) { mut v =>
+            if show_side {
+                draw_sidebar(u, s, mut v)
+            }
+            if s.view == View.Course && s.sel < s.courses.len() {
+                draw_course(u, s, narrow, mut v)
+            } else if s.view == View.Cumulative {
+                draw_cumulative(u, s, narrow, mut v)
+            } else {
+                draw_home(u, s, narrow, mut v)
+            }
+        }
+        if s.dialog != Dialog.None {
+            draw_dialog(u, s, mut v)
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseDialog)
+            if s.dialog is .NewCourse {
+                v.key(ui.KeyIn.Enter, ui.Mods {}, .SaveNewCourse)
+            } else if s.dialog is .NewTerm {
+                v.key(ui.KeyIn.Enter, ui.Mods {}, .SaveNewTerm)
+            } else if s.dialog is .EditTerm {
+                v.key(ui.KeyIn.Enter, ui.Mods {}, .SaveTermName)
+            }
+        }
+    }
+}
+
+// ---------- entry ----------
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host } {
+        let state = load()
+        ui.run("Grades", 1180.0, 780.0, move state, draw,
+            { mut s, move msg, move cmds => run_on(mut s, move msg, move cmds) })
+    }
+}
+
+// ---------- tests ----------
+
+test "course grade and what is needed come from the assessments" {
+    let c = Course {
+        name: "Eng. Mechanics II",
+        credits: "0.50",
+        term: 0,
+        hidden: false,
+        overall: "",
+        groups: [Group { name: "Quizzes" }, Group { name: "Assignments" }].to_vec(),
+        items: [
+            Item { name: "Q1", weight: "5", mark: "70", group: 0 },
+            Item { name: "Q2", weight: "5", mark: "65", group: 0 },
+            Item { name: "Q3", weight: "5", mark: "", group: 0 },
+            Item { name: "A1", weight: "5", mark: "82", group: 1 },
+            Item { name: "A2", weight: "5", mark: "74", group: 1 },
+            Item { name: "A3", weight: "5", mark: "", group: 1 },
+            Item { name: "A4", weight: "5", mark: "", group: 1 },
+            Item { name: "Final", weight: "65", mark: "", group: 1 },
+        ].to_vec(),
+    }
+    let st = stats(c)
+    assert fmt1(st.graded_w) == "20.0"
+    assert fmt1(st.total_w) == "100.0"
+    assert fmt1(course_value(c) ?? 0.0) == "72.8"
+    assert fmt1(course_need(c, 75.0) ?? 0.0) == "75.6"
+    let g = group_stats(c, 1)
+    assert fmt1(g.graded_w) == "10.0"
+    assert fmt1(group_avg(g) ?? 0.0) == "78.0"
+    assert next_item(c, 1) is .Some(5)
+}
+
+test "a course with only an overall grade still counts" {
+    let c = Course {
+        name: "Calculus I",
+        credits: "0.50",
+        term: 0,
+        hidden: false,
+        overall: "80",
+        groups: [],
+        items: [],
+    }
+    assert fmt1(course_value(c) ?? 0.0) == "80.0"
+    assert course_need(c, 70.0) is .None
+}
+
+test "average and what is needed across courses" {
+    let terms: Vec<Term> = [
+        Term { name: "Fall 2026", hidden: false },
+        Term { name: "Winter 2027", hidden: false },
+    ].to_vec()
+    let cs: Vec<Course> = [
+        Course { name: "A", credits: "0.50", term: 0, hidden: false, overall: "52", groups: [], items: [] },
+        Course { name: "B", credits: "0.50", term: 0, hidden: false, overall: "45", groups: [], items: [] },
+        Course { name: "C", credits: "0.50", term: 0, hidden: false, overall: "61", groups: [], items: [] },
+        Course { name: "D", credits: "0.50", term: 0, hidden: false, overall: "66", groups: [], items: [] },
+        Course { name: "E", credits: "0.50", term: 1, hidden: false, overall: "", groups: [], items: [] },
+        Course { name: "F", credits: "0.50", term: 1, hidden: false, overall: "", groups: [], items: [] },
+    ].to_vec()
+    let t = totals(cs, terms, "", .None, false)
+    assert fmt1(average(t) ?? 0.0) == "56.0"
+    assert fmt2(t.graded_credits) == "2.00"
+    assert fmt2(t.left_credits) == "1.00"
+    assert fmt1(needed(t, 70.0) ?? 0.0) == "98.0"
+}
+
+test "a retake replaces the old grade in the projection only" {
+    let terms: Vec<Term> = [
+        Term { name: "Fall 2026", hidden: false },
+        Term { name: "Winter 2027", hidden: false },
+    ].to_vec()
+    let pending: Vec<Course> = [
+        Course { name: "X", credits: "0.50", term: 0, hidden: false, overall: "52", groups: [], items: [] },
+        Course { name: "X", credits: "0.50", term: 1, hidden: false, overall: "", groups: [], items: [] },
+    ].to_vec()
+    let rec = totals(pending, terms, "", .None, false)
+    assert rec.graded_count == 1
+    assert fmt1(average(rec) ?? 0.0) == "52.0"
+    let proj = totals(pending, terms, "", .None, true)
+    assert proj.graded_count == 0
+    assert fmt2(proj.left_credits) == "0.50"
+}
+
+priv fn sample_state() -> State {
+    State {
+        terms: [Term { name: "Fall 2026", hidden: false }].to_vec(),
+        courses: [
+            Course {
+                name: "Eng. Mechanics II",
+                credits: "0.50",
+                term: 0,
+                hidden: false,
+                overall: "",
+                groups: [Group { name: "Assignments" }].to_vec(),
+                items: [Item { name: "A1", weight: "20", mark: "82", group: 0 }].to_vec(),
+            },
+            Course { name: "Calculus I", credits: "0.50", term: 0, hidden: false, overall: "80", groups: [], items: [] },
+        ].to_vec(),
+        target: "70.0",
+        view: View.Home,
+        sel: 0,
+        sel_term: 0,
+        open_group: .None,
+        dialog: Dialog.None,
+        draft_name: "",
+        draft_credits: "0.50",
+        side_open: false,
+        whatif: "",
+        can_undo: false,
+        undo_terms: [],
+        undo_courses: [],
+    }
+}
+
+test "encode and decode round-trip, groups and items included" {
+    let back = decode(encode(sample_state()))
+    assert back.courses.len() == 2
+    assert back.courses[0].groups.len() == 1
+    assert back.courses[0].groups[0].name == "Assignments"
+    assert back.courses[0].items.len() == 1
+    assert back.courses[0].items[0].mark == "82"
+    assert back.courses[1].overall == "80"
+    assert back.terms.len() == 1
+}
+
+test "the home screen draws and a course opens" {
+    let s = sample_state()
+    let w = ui.Scene.open<Msg>(64, 1180.0, 780.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("root").child("body").child("side")) is .Some(_)
+    assert w.rect_of(ui.key("root").child("body").child("main").child("tbar")) is .Some(_)
+    assert w.rect_of(ui.key("root").child("body").child("main").child("page").child("head")) is .Some(_)
+    ui.dispatch_with(mut w, mut s, .OpenCourse(0), draw, update)
+    assert s.view == View.Course
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("root").child("body").child("main").child("page").child("fname")) is .Some(_)
+}
+
+test "the new course dialog saves the course into the term" {
+    let s = sample_state()
+    let w = ui.Scene.open<Msg>(64, 1180.0, 780.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    ui.dispatch_with(mut w, mut s, .OpenDialog(Dialog.NewCourse), draw, update)
+    assert s.dialog == Dialog.NewCourse
+    ui.dispatch_with(mut w, mut s, .SetDraftName("CHEM*1040"), draw, update)
+    ui.dispatch_with(mut w, mut s, .SetDraftCredits("0.75"), draw, update)
+    ui.dispatch_with(mut w, mut s, .SaveNewCourse, draw, update)
+    assert s.dialog == Dialog.None
+    assert s.courses.len() == 3
+    assert s.courses[2].name == "CHEM*1040"
+    assert s.courses[2].credits == "0.75"
+    assert s.courses[2].term == 0
+    assert s.sel == 2
+}
+
+test "the sidebar eye hides a term from the calculations" {
+    let s = sample_state()
+    let all = totals(s.courses, s.terms, "", .None, false)
+    assert fmt1(average(all) ?? 0.0) == "81.0"
+    let w = ui.Scene.open<Msg>(64, 1180.0, 780.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    ui.dispatch_with(mut w, mut s, .ToggleTerm(0), draw, update)
+    assert s.terms[0].hidden
+    let after = totals(s.courses, s.terms, "", .None, false)
+    assert average(after) is .None
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("root").child("body").child("side").child("t 0").child("eye 0")) is .Some(_)
+    ui.dispatch_with(mut w, mut s, .ToggleCourse(0), draw, update)
+    assert s.courses[0].hidden
+}
+
+test "the what-if projects the final cumulative" {
+    let s = sample_state()
+    let w = ui.Scene.open<Msg>(64, 1180.0, 780.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    ui.dispatch_with(mut w, mut s, .OpenDialog(Dialog.NewCourse), draw, update)
+    ui.dispatch_with(mut w, mut s, .SetDraftName("CHEM*1040"), draw, update)
+    ui.dispatch_with(mut w, mut s, .SetDraftCredits("0.50"), draw, update)
+    ui.dispatch_with(mut w, mut s, .SaveNewCourse, draw, update)
+    let t = totals(s.courses, s.terms, "", .None, true)
+    assert fmt2(t.left_credits) == "0.50"
+    assert fmt1(whatif_final(t, 90.0) ?? 0.0) == "84.0"
+    ui.dispatch_with(mut w, mut s, .SetWhatif("90"), draw, update)
+    assert s.whatif == "90"
+}
+
+test "moving a term swaps it with its neighbour" {
+    let s = sample_state()
+    let w = ui.Scene.open<Msg>(64, 1180.0, 780.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    ui.dispatch_with(mut w, mut s, .OpenDialog(Dialog.NewTerm), draw, update)
+    ui.dispatch_with(mut w, mut s, .SetDraftName("Winter 2027"), draw, update)
+    ui.dispatch_with(mut w, mut s, .SaveNewTerm, draw, update)
+    assert s.terms.len() == 2
+    ui.dispatch_with(mut w, mut s, .MoveTermUp(1), draw, update)
+    assert s.terms[0].name == "Winter 2027"
+    assert s.terms[1].name == "Fall 2026"
+    assert s.courses[0].term == 1
+    assert s.sel_term == 0
+}
+
+test "a course moves up inside its term only" {
+    let s = sample_state()
+    let w = ui.Scene.open<Msg>(64, 1180.0, 780.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    ui.dispatch_with(mut w, mut s, .MoveCourseUp(1), draw, update)
+    assert s.courses[0].name == "Calculus I"
+    assert s.courses[1].name == "Eng. Mechanics II"
+    ui.dispatch_with(mut w, mut s, .MoveCourseDown(0), draw, update)
+    assert s.courses[0].name == "Eng. Mechanics II"
+}
+
+test "the cumulative breakdown adds every term up" {
+    let s = sample_state()
+    let all = totals(s.courses, s.terms, "", .None, false)
+    assert fmt1(average(all) ?? 0.0) == "81.0"
+    assert fmt2(all.graded_credits) == "1.00"
+    assert course_status(s.courses, s.terms, 0) == "counts"
+    let w = ui.Scene.open<Msg>(64, 1180.0, 780.0)
+    let sh = ui.FakeShell {}
+    ui.dispatch_with(mut w, mut s, .ShowCumulative, draw, update)
+    assert s.view == View.Cumulative
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("root").child("body").child("main").child("page").child("chead")) is .Some(_)
+    assert w.rect_of(ui.key("root").child("body").child("main").child("page").child("stats")) is .Some(_)
+}
+
+test "the course fields edit their own course" {
+    let s = sample_state()
+    let w = ui.Scene.open<Msg>(64, 1180.0, 780.0)
+    let sh = ui.FakeShell {}
+    ui.dispatch_with(mut w, mut s, .OpenCourse(0), draw, update)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    ui.dispatch_with(mut w, mut s, .SetOverall(0, "88"), draw, update)
+    assert s.courses[0].overall == "88"
+    assert s.courses[1].overall == "80"
+    ui.dispatch_with(mut w, mut s, .SetCredits(1, "0.75"), draw, update)
+    assert s.courses[1].credits == "0.75"
+    assert s.courses[0].credits == "0.50"
+}
+
+test "a new term is added and selected" {
+    let s = sample_state()
+    let w = ui.Scene.open<Msg>(64, 1180.0, 780.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    ui.dispatch_with(mut w, mut s, .OpenDialog(Dialog.NewTerm), draw, update)
+    ui.dispatch_with(mut w, mut s, .SetDraftName("Winter 2027"), draw, update)
+    ui.dispatch_with(mut w, mut s, .SaveNewTerm, draw, update)
+    assert s.terms.len() == 2
+    assert s.terms[1].name == "Winter 2027"
+    assert s.sel_term == 1
+    assert s.dialog == Dialog.None
+}
+
+test "deleting a term drops its courses and renumbers the rest" {
+    let s = sample_state()
+    let w = ui.Scene.open<Msg>(64, 1180.0, 780.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    ui.dispatch_with(mut w, mut s, .OpenDialog(.ConfirmTerm(0)), draw, update)
+    assert s.terms.len() == 1
+    ui.dispatch_with(mut w, mut s, .ConfirmDelete, draw, update)
+    assert s.terms.len() == 0
+    assert s.courses.len() == 0
+    assert s.can_undo
+    ui.dispatch_with(mut w, mut s, .Undo, draw, update)
+    assert s.terms.len() == 1
+    assert s.courses.len() == 2
+    assert !s.can_undo
+}

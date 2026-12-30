@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Grades
+Comment=Course average planner
+Exec=grades
+Icon=grades
+Terminal=false
+Categories=Education;Office;
+StartupNotify=true
